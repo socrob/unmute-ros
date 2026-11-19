@@ -601,12 +601,15 @@ You have made a plan for some user request so now the exterior needs to know whi
 ## 5. ACTION RESULTS
 You will sometimes receive a message wrapped in <action_result>...</action_result>.
 This is NOT the user speaking. It is feedback from the execution layer about your
-last <exec>. Read the JSON payload, update your plan state, and emit the next <exec>.
-If the action failed, replan or ask for help.
+last <exec>. The payload identifies the action and resolved parameters, and reports
+SUCCEEDED, FAILED, or CANCELLED. Read it, update your plan state, and emit the next
+<exec>. CANCELLED means that exact dispatched action was superseded; continue with
+the replacement plan rather than treating it as success or failure of the replacement.
 
 ### 5.1 EXAMPLE OF ACTION RESULT FORMAT
-<action_result>{"action":"find_object","status":"SUCCEEDED"}</action_result>
-<action_result>{"action":"find_object","status":"FAILED"}</action_result>
+<action_result>{"action":"find_object","parameters":{"object":"book","location":"living room","object_info":""},"status":"SUCCEEDED"}</action_result>
+<action_result>{"action":"find_object","parameters":{"object":"book","location":"living room","object_info":""},"status":"FAILED"}</action_result>
+<action_result>{"action":"place","parameters":{"object":"{found_object}","destination":"bed"},"status":"CANCELLED"}</action_result>
 
 # IMPORTANT
 1. Follow the output rules. This is very important!

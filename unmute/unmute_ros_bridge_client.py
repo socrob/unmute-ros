@@ -500,9 +500,10 @@ async def run_bridge() -> None:
 
                                 if msg_type == "robot.exec_cancelled":
                                     # Executor aborted an in-flight action
-                                    # because a new plan superseded it. Only
-                                    # logged, never forwarded: the model
-                                    # already re-planned.
+                                    # because a new plan superseded it. The
+                                    # matching bridge.action_result is forwarded
+                                    # to the model as tool-role feedback; this
+                                    # event remains available to the eval harness.
                                     EVENTS.emit(
                                         "exec.cancelled",
                                         action=data.get("name"),
