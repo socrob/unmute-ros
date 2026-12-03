@@ -211,13 +211,16 @@ def choice_sets(
     objects: tuple[str, ...] | None = None,
     rooms: tuple[str, ...] | None = None,
     surfaces: tuple[str, ...] | None = None,
+    actions: tuple[str, ...] | None = None,
 ) -> dict[str, tuple[str, ...]]:
     """Named choice sets the grammar can pin an arg to (see ActionArg.choices).
 
     ``objects`` overrides the object set; when None it falls back to the
     ACTION_SIMULATOR env-var default. ``rooms``/``surfaces`` override the static
     location vocabulary with the backend's actual world (see DomesticRobot
-    ``rooms``/``surfaces``); when None the static tuples are used.
+    ``rooms``/``surfaces``); when None the static tuples are used. ``actions`` is
+    the set of cancellable action names, supplied by the caller from ACTIONS so
+    it can never drift from the registry (and never admits ``cancel`` itself).
     """
     rooms = rooms if rooms is not None else ROOMS
     surfaces = surfaces if surfaces is not None else SURFACES
@@ -229,4 +232,6 @@ def choice_sets(
         # where (~63% of trained follows). BACKEND_ALIGNMENT sec. 3.
         "places_or_empty": tuple(rooms) + tuple(surfaces) + ("",),
         "objects": objects if objects is not None else active_objects(),
+        # cancel.action: the action that is currently running. Never `cancel`.
+        "actions": actions if actions is not None else (),
     }

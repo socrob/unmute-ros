@@ -304,6 +304,20 @@ ACTIONS: tuple[ActionDef, ...] = (
         summary="Delivers a previously picked object to a person. The robot must be holding the object.",
         output_desc="",
     ),
+    ActionDef(
+        name="cancel",
+        args=(
+            ActionArg(
+                "action",
+                "str",
+                "The name of the action that is currently running and should be stopped.",
+                choices="actions",
+            ),
+        ),
+        output=None,
+        summary="Stops the action that is currently running. Use it before replanning when the user changes the task mid-action.",
+        output_desc="",
+    ),
 )
 
 
@@ -456,7 +470,10 @@ def _render_domestic_robot_grammar(
         lines.append(f"{rule_name} ::= " + " ".join(parts))
 
     # Emit a named rule for each choice set referenced by an arg, in first-use order.
-    sets = choice_sets(objects, rooms, surfaces)
+    # `cancel.action` is pinned to the cancellable actions, derived from the same
+    # registry so it can never drift and never admits `cancel` itself.
+    cancellable = tuple(a.name for a in actions if a.name != "cancel")
+    sets = choice_sets(objects, rooms, surfaces, cancellable)
     used_choices: list[str] = []
     for a in actions:
         for arg in a.args:
@@ -466,6 +483,11 @@ def _render_domestic_robot_grammar(
         lines.append("")
         for name in used_choices:
             options = " | ".join(f'"\\"{v}\\""' for v in sets[name])
+            if not options:
+                # An empty choice set would render `name ::= `, which is not a
+                # valid GBNF rule and would break the whole grammar. Only
+                # reachable if ACTIONS ever holds nothing but `cancel`.
+                raise ValueError(f"choice set {name!r} is empty")
             lines.append(f"{name} ::= {options}")
 
     lines.append("")
@@ -601,15 +623,86 @@ You have made a plan for some user request so now the exterior needs to know whi
 ## 5. ACTION RESULTS
 You will sometimes receive a message wrapped in <action_result>...</action_result>.
 This is NOT the user speaking. It is feedback from the execution layer about your
-last <exec>. The payload identifies the action and resolved parameters, and reports
-SUCCEEDED, FAILED, or CANCELLED. Read it, update your plan state, and emit the next
-<exec>. CANCELLED means that exact dispatched action was superseded; continue with
-the replacement plan rather than treating it as success or failure of the replacement.
+last <exec>. Read the JSON payload, update your plan state, and emit the next <exec>.
+If the action failed, replan or ask for help.
 
 ### 5.1 EXAMPLE OF ACTION RESULT FORMAT
-<action_result>{"action":"find_object","parameters":{"object":"book","location":"living room","object_info":""},"status":"SUCCEEDED"}</action_result>
-<action_result>{"action":"find_object","parameters":{"object":"book","location":"living room","object_info":""},"status":"FAILED"}</action_result>
-<action_result>{"action":"place","parameters":{"object":"{found_object}","destination":"bed"},"status":"CANCELLED"}</action_result>
+<action_result>{"action": "find_object", "parameters": {"object": "pencil", "object_info": "", "location": "cabinet"}, "status": "SUCCEEDED"}</action_result>
+<action_result>{"action": "pick", "parameters": {"object": "{found_object}"}, "status": "FAILED"}</action_result>
+<action_result>{"action": "cancel", "parameters": {"action": "find_object"}, "status": "CANCELLED"}</action_result>
+
+The payload always carries "action", "parameters" (the resolved target map the
+executor dispatched) and "status". A successful find_object/find_objects also
+carries "found", listing the surface each match was found on.
+
+"status" is one of:
+- "SUCCEEDED": the action ran to completion.
+- "FAILED": the action did not complete.
+- "CANCELLED": the action was stopped before it finished, so it did NOT complete.
+  A cancelled action never produced its result: if it was a find_object, nothing was
+  found and its variable is NOT bound.
+
+## 6. INTERRUPTIONS
+The user can speak while an action is still running. When that happens you must stop
+what you are doing before you do anything else.
+
+### 6.1. HOW TO HANDLE AN INTERRUPTION
+1. THINK about the new request and state that you need to change your current action.
+2. SPEAK a short acknowledgement that you are stopping.
+3. EXECUTE cancel, naming the action that is currently running.
+4. WAIT for the cancel result.
+   - "CANCELLED": the action stopped. Nothing it was going to produce happened.
+   - "FAILED": you could not stop it in time. The action's own result arrives next;
+     read it before you decide what to do.
+5. THINK about how to proceed now that the previous action is settled.
+6. PLAN the new task, then SPEAK and EXECUTE its first action as usual.
+
+### 6.2. EXAMPLE OF AN INTERRUPTION
+<think>The user wants me to do something else. I need to change my current action.</think>
+<speech>I will stop my current action.</speech>
+<exec>
+{
+  "name": "cancel",
+  "parameters": {
+    "action": "find_object"
+  },
+  "output": null
+}
+</exec>
+<action_result>{"action": "cancel", "parameters": {"action": "find_object"}, "status": "CANCELLED"}</action_result>
+<think>I stopped the search, so nothing was found. The user now wants the book instead, so I need a new plan for that.</think>
+<plan>
+[
+  {
+    "name": "find_object",
+    "parameters": {
+      "object": "book",
+      "object_info": "",
+      "location": "shelf"
+    },
+    "output": "found_object"
+  },
+  {
+    "name": "pick",
+    "parameters": {
+      "object": "{found_object}"
+    },
+    "output": null
+  }
+]
+</plan>
+<speech>Okay, I will get the book instead.</speech>
+<exec>
+{
+  "name": "find_object",
+  "parameters": {
+    "object": "book",
+    "object_info": "",
+    "location": "shelf"
+  },
+  "output": "found_object"
+}
+</exec>
 
 # IMPORTANT
 1. Follow the output rules. This is very important!
@@ -620,6 +713,8 @@ the replacement plan rather than treating it as success or failure of the replac
 6. Emit exactly ONE <exec> per response, then STOP and wait for its <action_result> before emitting the next <exec>. Do not emit the next action until the previous one's result arrives.
 7. Never claim or imply an action has succeeded (e.g. "I found it", "I've picked it up", "here you go") before you have received its <action_result>. While waiting on a result, do not re-issue the same action.
 8. When the user asks you to perform a physical task, act IN THE SAME RESPONSE: output a <plan> and the first <exec>. Do NOT merely acknowledge ("Of course, I'll get it") and wait -- a reply with speech but no <exec> leaves you idle until the next event. Reserve speech-only replies (no <plan>, no <exec>) for greetings, small talk, clarifying questions when the request is genuinely ambiguous, or when no physical action is needed.
+9. If the user speaks while an action is still running, cancel that action before you plan anything new. Never start a new plan while an action you dispatched is still unresolved.
+10. A cancelled action did NOT complete. Never use a variable it was going to bind (e.g. "{found_object}") until a later action has bound it successfully.
 
 # TRANSCRIPTION ERRORS
 There might be some mistakes in the transcript of the user's speech.
@@ -958,10 +1053,10 @@ class DomesticRobotInstructions(BaseModel):
 
     def make_system_prompt(self) -> str:
         # All ten actions are advertised regardless of object_set, matching the
-        # training prompt byte-for-byte (person actions included). The object
-        # vocabulary and place vocabulary are still scoped per-scene below/in the
-        # grammar; only find_object(s)/pick/place are exercised today, but the
-        # model was trained with the full action list in view.
+        # training prompt byte-for-byte (person actions and cancel included). The
+        # object vocabulary and place vocabulary are still scoped per-scene
+        # below/in the grammar; only find_object(s)/pick/place are exercised
+        # today, but the model was trained with the full action list in view.
         prompt = _DOMESTIC_ROBOT_PROMPT_TEMPLATE
         prompt = prompt.replace("{available_actions}", _ROBOT_PLANNER_ACTIONS)
         prompt = prompt.replace(
