@@ -11,10 +11,20 @@ Run from the unmute-ros/ root:
 world, mirroring what the bridge forwards from the backend's world_vocab(); omit
 them to see the static robot_world tuples.
 
+--sha256 prints only the fingerprint of the rendered grammar, which is the same
+value the backend logs as ``Guided decoding: ON (sha256=...)``. Use it to prove
+that what you rendered offline is byte-identical to what vLLM was given:
+
+    uv run python -m unmute.scripts.print_robot_grammar --object-set sim \
+        --rooms "bathroom,bedroom,kitchen,living room" \
+        --surfaces "arm chair,bed,counter top,dining table,dresser,shelf,sofa" \
+        --sha256
+
 See also print_robot_combinations.sh, which dumps every combination at once.
 """
 
 import argparse
+import hashlib
 
 from unmute.llm.robot_world import objects_for
 from unmute.llm.system_prompt import ACTIONS, _render_domestic_robot_grammar
@@ -34,16 +44,25 @@ def main() -> None:
     parser.add_argument(
         "--surfaces", default=None, help="comma-separated surface vocabulary"
     )
+    parser.add_argument(
+        "--sha256",
+        action="store_true",
+        help="print only the grammar fingerprint (matches the backend log line)",
+    )
     args = parser.parse_args()
 
-    print(
-        _render_domestic_robot_grammar(
-            ACTIONS,
-            objects_for(args.object_set),
-            _split(args.rooms),
-            _split(args.surfaces),
-        )
+    grammar = _render_domestic_robot_grammar(
+        ACTIONS,
+        objects_for(args.object_set),
+        _split(args.rooms),
+        _split(args.surfaces),
     )
+
+    if args.sha256:
+        print(hashlib.sha256(grammar.encode()).hexdigest()[:16])
+        return
+
+    print(grammar)
 
 
 if __name__ == "__main__":

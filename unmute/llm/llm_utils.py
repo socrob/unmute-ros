@@ -1,3 +1,5 @@
+import hashlib
+import logging
 import os
 import re
 from copy import deepcopy
@@ -9,6 +11,8 @@ from openai import AsyncOpenAI, OpenAI
 from unmute.kyutai_constants import LLM_SERVER
 
 from ..kyutai_constants import KYUTAI_LLM_API_KEY, KYUTAI_LLM_MODEL
+
+logger = logging.getLogger(__name__)
 
 INTERRUPTION_CHAR = "—"  # em-dash
 USER_SILENCE_MARKER = "..."
@@ -154,6 +158,45 @@ def autoselect_model() -> str:
     return models.data[0].id
 
 
+def _log_grammar_once(guided_grammar: str | None) -> None:
+    """Log the exact grammar sent to vLLM, once per distinct grammar.
+
+    The grammar is rendered per session from the scene vocabulary, so it changes
+    when the world does. Logging every turn would flood the log; logging the
+    first occurrence of each distinct grammar is enough to answer "what is
+    actually being enforced right now" and to diff against an offline render
+    (`python -m unmute.scripts.print_robot_grammar`).
+
+    UNMUTE_LOG_GRAMMAR=0 silences it; UNMUTE_LOG_GRAMMAR=full prints the whole
+    grammar instead of just its fingerprint and rule count.
+    """
+    if os.environ.get("UNMUTE_LOG_GRAMMAR", "1") == "0":
+        return
+    if guided_grammar is None:
+        logger.info("Guided decoding: OFF (no grammar sent to vLLM)")
+        return
+
+    digest = hashlib.sha256(guided_grammar.encode()).hexdigest()[:16]
+    if digest in _logged_grammar_digests:
+        return
+    _logged_grammar_digests.add(digest)
+
+    rules = sum(
+        1 for line in guided_grammar.splitlines() if "::=" in line and line.strip()
+    )
+    logger.info(
+        "Guided decoding: ON (sha256=%s, %d rules, %d bytes)",
+        digest,
+        rules,
+        len(guided_grammar),
+    )
+    if os.environ.get("UNMUTE_LOG_GRAMMAR") == "full":
+        logger.info("Guided grammar:\n%s", guided_grammar)
+
+
+_logged_grammar_digests: set[str] = set()
+
+
 class VLLMStream:
     def __init__(
         self,
@@ -172,6 +215,7 @@ class VLLMStream:
         self.model = autoselect_model()
         self.temperature = temperature
         self.guided_grammar = guided_grammar
+        _log_grammar_once(guided_grammar)
 
     async def chat_completion(
         self, messages: list[dict[str, str]]
