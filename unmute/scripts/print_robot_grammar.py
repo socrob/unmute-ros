@@ -6,6 +6,8 @@ Run from the unmute-ros/ root:
     uv run python -m unmute.scripts.print_robot_grammar --object-set sim
     uv run python -m unmute.scripts.print_robot_grammar --object-set sim \
         --rooms "bedroom,kitchen" --surfaces "bed,counter top"
+    uv run python -m unmute.scripts.print_robot_grammar --object-set sim \
+        --prefilled-think --rooms "bedroom,kitchen" --surfaces "bed,counter top"
 
 --rooms/--surfaces (comma-separated) scope the place vocabulary to a specific
 world, mirroring what the bridge forwards from the backend's world_vocab(); omit
@@ -18,6 +20,7 @@ that what you rendered offline is byte-identical to what vLLM was given:
     uv run python -m unmute.scripts.print_robot_grammar --object-set sim \
         --rooms "bathroom,bedroom,kitchen,living room" \
         --surfaces "arm chair,bed,counter top,dining table,dresser,shelf,sofa" \
+        --prefilled-think \
         --sha256
 
 See also print_robot_combinations.sh, which dumps every combination at once.
@@ -45,6 +48,11 @@ def main() -> None:
         "--surfaces", default=None, help="comma-separated surface vocabulary"
     )
     parser.add_argument(
+        "--prefilled-think",
+        action="store_true",
+        help="render the continuation grammar for templates that prefill <think>",
+    )
+    parser.add_argument(
         "--sha256",
         action="store_true",
         help="print only the grammar fingerprint (matches the backend log line)",
@@ -56,6 +64,7 @@ def main() -> None:
         objects_for(args.object_set),
         _split(args.rooms),
         _split(args.surfaces),
+        prefilled_think=args.prefilled_think,
     )
 
     if args.sha256:

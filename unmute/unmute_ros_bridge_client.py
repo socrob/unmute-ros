@@ -12,6 +12,7 @@ import websockets
 
 from unmute.eval_events import EventLog
 from unmute.llm.llm_utils import (
+    LLM_ENABLE_THINKING,
     LLM_FREQUENCY_PENALTY,
     LLM_MAX_TOKENS,
     LLM_REPETITION_PENALTY,
@@ -295,6 +296,7 @@ async def run_bridge() -> None:
                                 "max_tokens": LLM_MAX_TOKENS,
                                 "repetition_penalty": LLM_REPETITION_PENALTY,
                                 "frequency_penalty": LLM_FREQUENCY_PENALTY,
+                                "enable_thinking": LLM_ENABLE_THINKING,
                             },
                             pcm_format=PCM_FORMAT,
                             input_sr=INPUT_SAMPLE_RATE,

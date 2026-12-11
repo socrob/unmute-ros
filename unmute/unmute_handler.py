@@ -31,8 +31,10 @@ from unmute.llm.llm_utils import (
     INTERRUPTION_CHAR,
     USER_SILENCE_MARKER,
     VLLMStream,
+    autoselect_model,
     get_openai_client,
     rechunk_to_words,
+    uses_prefilled_thinking,
 )
 from unmute.llm.unmute_tag_parser import extract_speech_tags
 from unmute.quest_manager import Quest, QuestManager
@@ -237,8 +239,14 @@ class UnmuteHandler(AsyncStreamHandler):
         quest = await self.start_up_tts(generating_message_i)
         instructions = self.chatbot.get_instructions()
         is_domestic_robot = getattr(instructions, "type", None) == "domestic_robot"
+        model = autoselect_model()
+        prefilled_think = uses_prefilled_thinking(model)
         make_grammar = getattr(instructions, "make_guided_grammar", None)
-        guided_grammar = make_grammar() if make_grammar is not None else None
+        guided_grammar = (
+            make_grammar(prefilled_think=prefilled_think)
+            if make_grammar is not None
+            else None
+        )
 
         llm = VLLMStream(
             # if generating_message_i is 2, then we have a system prompt + an empty
@@ -253,6 +261,7 @@ class UnmuteHandler(AsyncStreamHandler):
             if (generating_message_i == 2 and not is_domestic_robot)
             else FURTHER_MESSAGES_TEMPERATURE,
             guided_grammar=guided_grammar,
+            model=model,
         )
 
         messages = self.chatbot.preprocessed_messages()

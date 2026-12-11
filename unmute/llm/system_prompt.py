@@ -395,21 +395,18 @@ def _render_domestic_robot_grammar(
     objects: tuple[str, ...] | None = None,
     rooms: tuple[str, ...] | None = None,
     surfaces: tuple[str, ...] | None = None,
+    *,
+    prefilled_think: bool = False,
 ) -> str:
     """Generate a GBNF grammar enforcing the domestic robot output format.
 
-    Top-level shape: any ordered run of <think>/<plan>/<speech> blocks, then an
-    optional single trailing <exec>. This mirrors the real training turn shapes,
-    where the planning turn is ``think plan speech exec`` but continuation turns
-    (after an <action_result>) are ``speech exec`` with NO think/plan, and a
-    finished/clarifying turn may be ``speech`` alone. Forcing think-first (as an
-    earlier version did) forbade the single most common turn shape and pushed the
-    model off-distribution, so we keep the prelude free-form and only cap it at one
-    trailing exec (one action per turn, per IMPORTANT rule 6). Blocks may be
-    separated by whitespace/newlines (``ws``), matching the trace formatter.
-    Each action is a strict per-name rule derived from ACTIONS, emitting
-    ``{"name": ..., "parameters": {...}, "output": ...}``. The ``output`` value is a
-    fixed literal per action: the bound variable name, or JSON ``null``.
+    Normally, the root enumerates the real training turn shapes, including
+    complete ``<think>`` tags. With ``prefilled_think``, it instead constrains
+    the generated thought body and closing tag because Qwen's template supplied
+    the opener in the prompt. Each action is a strict per-name rule derived from
+    ACTIONS, emitting ``{"name": ..., "parameters": {...}, "output": ...}``.
+    The ``output`` value is a fixed literal per action: the bound variable name,
+    or JSON ``null``.
     """
     action_rule_names = [a.name for a in actions]
     action_alt = " | ".join(action_rule_names)
@@ -421,19 +418,33 @@ def _render_domestic_robot_grammar(
     # planning turn acts), and <speech> NEVER precedes <plan> -- the canonical
     # order is think->plan->speech->exec. Blocks may be separated by
     # whitespace/newlines (`ws`).
-    root_alternatives = [
-        "think ws plan ws speech ws exec",  # planning turn
-        "plan ws speech ws exec",  # planning turn, no think
-        "think ws speech ws exec",  # act turn with reasoning
-        "speech ws exec",  # continuation (most common)
-        "think ws speech",  # reasoned speech-only (clarify/greet)
-        "speech",  # speech-only (done/ack)
-        "think ws exec",  # act with reasoning, no speech
-        "exec",  # bare action
-    ]
+    if prefilled_think:
+        # Qwen chat templates put the opening <think> in the prompt. The grammar
+        # therefore starts at the generated thought body and requires its closer.
+        thought_prefix = 'thought-body "</think>" ws '
+        root_alternatives = [
+            thought_prefix + "plan ws speech ws exec",
+            thought_prefix + "speech ws exec",
+            thought_prefix + "speech",
+            thought_prefix + "exec",
+        ]
+    else:
+        root_alternatives = [
+            "think ws plan ws speech ws exec",  # planning turn
+            "plan ws speech ws exec",  # planning turn, no think
+            "think ws speech ws exec",  # act turn with reasoning
+            "speech ws exec",  # continuation (most common)
+            "think ws speech",  # reasoned speech-only (clarify/greet)
+            "speech",  # speech-only (done/ack)
+            "think ws exec",  # act with reasoning, no speech
+            "exec",  # bare action
+        ]
     lines.append("root ::= " + " | ".join(root_alternatives))
     lines.append("")
-    lines.append('think ::= "<think>" inner-text "</think>"')
+    if prefilled_think:
+        lines.append("thought-body ::= [^<]+")
+    else:
+        lines.append('think ::= "<think>" inner-text "</think>"')
     lines.append('speech    ::= "<speech>" inner-text "</speech>"')
     lines.append(
         'plan      ::= "<plan>" ws "[" ws action ("," ws action)* ws "]" ws "</plan>"'
@@ -1064,12 +1075,16 @@ class DomesticRobotInstructions(BaseModel):
         )
         return prompt
 
-    def make_guided_grammar(self) -> str | None:
+    def make_guided_grammar(self, *, prefilled_think: bool = False) -> str | None:
         if os.environ.get("UNMUTE_GUIDED_DECODING", "1") == "0":
             return None
         rooms, surfaces = self._places()
         return _render_domestic_robot_grammar(
-            ACTIONS, objects_for(self.object_set), rooms, surfaces
+            ACTIONS,
+            objects_for(self.object_set),
+            rooms,
+            surfaces,
+            prefilled_think=prefilled_think,
         )
 
 

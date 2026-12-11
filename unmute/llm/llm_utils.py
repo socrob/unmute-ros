@@ -44,6 +44,37 @@ LLM_MAX_TOKENS = int(os.environ.get("UNMUTE_LLM_MAX_TOKENS", "768"))
 LLM_REPETITION_PENALTY = float(os.environ.get("UNMUTE_LLM_REPETITION_PENALTY", "1.0"))
 LLM_FREQUENCY_PENALTY = float(os.environ.get("UNMUTE_LLM_FREQUENCY_PENALTY", "0.4"))
 
+# Qwen3.5-family chat templates gate reasoning on a Jinja variable, and the POLARITY
+# DIFFERS BETWEEN SIZES. Rendered from the real tokenizer_config.json files:
+#
+#   Qwen3.5-0.8B (the served family) -- thinking OFF unless explicitly enabled:
+#     {%- if enable_thinking is defined and enable_thinking is true %}
+#         {{- ' thinking\n' }}                  {# thinking ENABLED #}
+#     {%- else %}
+#         {{- ' thinking\n\n</think>\n\n' }}   {# thinking DISABLED #}
+#     {%- endif %}
+#
+#   Qwen3.5-4B -- the opposite default (thinking ON unless explicitly disabled):
+#     {%- if enable_thinking is defined and enable_thinking is false %}
+#         {{- ' thinking\n\n</think>\n\n' }}   {# thinking DISABLED #}
+#     {%- else %}
+#         {{- ' thinking\n' }}                  {# thinking ENABLED #}
+#     {%- endif %}
+#
+# So "leave it to the template default" is not portable: the 0.8B fine-tune we serve
+# pre-closes  thinking and never emits a reasoning block, while the 4B would. Sending
+# enable_thinking=True explicitly is the only way to get the same behaviour from both.
+#
+# WHY THIS IS SAFE FOR EVERY OTHER MODEL: vLLM filters request template kwargs against
+# the variables the template actually declares (resolve_chat_template_kwargs in
+# vllm/entrypoints/chat_utils.py). Qwen2.5's template declares no `enable_thinking`, so
+# the kwarg is dropped before rendering -- the same request body works unchanged for
+# Qwen2.5, Qwen3, Llama and Gemma. No model sniffing, no per-model branching.
+#
+# "auto" (default) sends it; "0" omits it, which is the pre-change behaviour and the
+# control arm for an A/B comparison.
+LLM_ENABLE_THINKING = os.environ.get("UNMUTE_LLM_ENABLE_THINKING", "auto").lower()
+
 
 def preprocess_messages_for_llm(
     chat_history: list[dict[str, str]],
@@ -95,6 +126,15 @@ def preprocess_messages_for_llm(
             message["content"] = message["content"][len(USER_SILENCE_MARKER) :]
 
     return output
+
+
+def uses_prefilled_thinking(model_id: str) -> bool:
+    """Whether thinking-enabled Qwen 3 templates prefill the opening think tag."""
+    if LLM_ENABLE_THINKING == "0":
+        return False
+    return re.search(
+        r"qwen(?:[-_.]?)3(?:\.5)?(?:[-_./]|$)", model_id.lower()
+    ) is not None
 
 
 async def rechunk_to_words(iterator: AsyncIterator[str]) -> AsyncIterator[str]:
@@ -161,11 +201,11 @@ def autoselect_model() -> str:
 def _log_grammar_once(guided_grammar: str | None) -> None:
     """Log the exact grammar sent to vLLM, once per distinct grammar.
 
-    The grammar is rendered per session from the scene vocabulary, so it changes
+    The     grammar is rendered per session from the scene vocabulary, so it changes
     when the world does. Logging every turn would flood the log; logging the
-    first occurrence of each distinct grammar is enough to answer "what is
-    actually being enforced right now" and to diff against an offline render
-    (`python -m unmute.scripts.print_robot_grammar`).
+    first occurrence of each distinct grammar identifies the request sent to
+    vLLM and allows it to be diffed against an offline render. The vLLM log
+    must still be checked for request errors or ignored parameters.
 
     UNMUTE_LOG_GRAMMAR=0 silences it; UNMUTE_LOG_GRAMMAR=full prints the whole
     grammar instead of just its fingerprint and rule count.
@@ -173,7 +213,7 @@ def _log_grammar_once(guided_grammar: str | None) -> None:
     if os.environ.get("UNMUTE_LOG_GRAMMAR", "1") == "0":
         return
     if guided_grammar is None:
-        logger.info("Guided decoding: OFF (no grammar sent to vLLM)")
+        logger.info("Structured-output grammar request: OFF (no grammar to send)")
         return
 
     digest = hashlib.sha256(guided_grammar.encode()).hexdigest()[:16]
@@ -185,7 +225,7 @@ def _log_grammar_once(guided_grammar: str | None) -> None:
         1 for line in guided_grammar.splitlines() if "::=" in line and line.strip()
     )
     logger.info(
-        "Guided decoding: ON (sha256=%s, %d rules, %d bytes)",
+        "Structured-output grammar request: ON (sha256=%s, %d rules, %d bytes)",
         digest,
         rules,
         len(guided_grammar),
@@ -194,7 +234,30 @@ def _log_grammar_once(guided_grammar: str | None) -> None:
         logger.info("Guided grammar:\n%s", guided_grammar)
 
 
+def _log_thinking_once(prefilled_thinking: bool) -> None:
+    """Record the effective thinking setting once, so a run's config is on the record.
+
+    Whether thinking actually happens also depends on the served model's chat
+    template declaring `enable_thinking`; this line only says what we asked for.
+    """
+    if _thinking_logged:
+        return
+    _thinking_logged.add(True)
+    if LLM_ENABLE_THINKING == "0":
+        logger.info("Thinking: OFF (UNMUTE_LLM_ENABLE_THINKING=0)")
+    else:
+        logger.info(
+            "Thinking: ON (chat_template_kwargs.enable_thinking=True; ignored by "
+            "templates that do not declare it)"
+        )
+    logger.info(
+        "Thinking prefix restoration: %s",
+        "enabled" if prefilled_thinking else "not needed",
+    )
+
+
 _logged_grammar_digests: set[str] = set()
+_thinking_logged: set[bool] = set()
 
 
 class VLLMStream:
@@ -203,27 +266,34 @@ class VLLMStream:
         client: AsyncOpenAI,
         temperature: float = 1.0,
         guided_grammar: str | None = None,
+        model: str | None = None,
     ):
         """
-        If `model` is None, it will look at the available models, and if there is only
-        one model, it will use that one. Otherwise, it will raise.
+        If `model` is None, autoselect_model() is used; it raises unless exactly one
+        model is available.
 
-        If `guided_grammar` is provided, vLLM's structured-output backend (xgrammar) is
-        used to constrain decoding to outputs matching the GBNF grammar.
+        If `guided_grammar` is provided, vLLM's structured-output API constrains
+        decoding to outputs matching the GBNF grammar. For recognized Qwen models
+        with a prefilled think opener, that opener is restored to the yielded stream.
         """
         self.client = client
-        self.model = autoselect_model()
+        self.model = model or autoselect_model()
+        self.prefilled_thinking = uses_prefilled_thinking(self.model)
         self.temperature = temperature
         self.guided_grammar = guided_grammar
         _log_grammar_once(guided_grammar)
+        _log_thinking_once(self.prefilled_thinking)
 
     async def chat_completion(
         self, messages: list[dict[str, str]]
     ) -> AsyncIterator[str]:
         extra_body: dict[str, Any] = {}
         if self.guided_grammar is not None:
-            extra_body["guided_grammar"] = self.guided_grammar
-            extra_body["guided_decoding_backend"] = "xgrammar"
+            extra_body["structured_outputs"] = {"grammar": self.guided_grammar}
+        if LLM_ENABLE_THINKING != "0":
+            # Harmless where the template does not declare the variable: vLLM
+            # filters it out before rendering (see the note at the definition).
+            extra_body["chat_template_kwargs"] = {"enable_thinking": True}
         if LLM_REPETITION_PENALTY != 1.0:
             # vLLM extension. Off by default: it also counts prompt tokens, which
             # truncates <speech> against this system prompt (see the note above).
@@ -241,6 +311,7 @@ class VLLMStream:
         )
 
         async with stream:
+            prefix_think_tag = self.prefilled_thinking
             async for chunk in stream:
                 if len(chunk.choices) == 0:
                     # OpenRouter sometimes does this, some kind of keep-alive chunk with no content. Just ignore it.
@@ -255,4 +326,7 @@ class VLLMStream:
                     # https://github.com/ggml-org/llama.cpp/blob/6491d6e4f1caf0ad2221865b4249ae6938a6308c/tools/server/tests/unit/test_chat_completion.py#L338
                     continue
 
+                if prefix_think_tag:
+                    yield "<think>"
+                    prefix_think_tag = False
                 yield chunk_content

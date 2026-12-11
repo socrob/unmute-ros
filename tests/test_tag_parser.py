@@ -139,6 +139,18 @@ def test_llm_tag_printer_discards_content_outside_tags():
     assert feed_all(src) == [("speech", "kept"), ("plan", "also kept")]
 
 
+def test_llm_tag_printer_ignores_prefilled_think_closer():
+    src = (
+        "The user wants a book. I need to find one first."
+        "</th|ink><plan>[{}]</plan><speech>I'll look.</speech><exec>{}</exec>"
+    )
+    assert feed_all(src) == [
+        ("plan", "[{}]"),
+        ("speech", "I'll look."),
+        ("exec", "{}"),
+    ]
+
+
 def test_llm_tag_printer_empty_body_not_yielded():
     assert feed_all("<speech></speech><plan></plan>") == []
 

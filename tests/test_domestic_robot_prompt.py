@@ -31,10 +31,10 @@ DATASET_PROMPT = Path(
 )
 
 
-def _grammar() -> str:
+def _grammar(*, prefilled_think: bool = False) -> str:
     return DomesticRobotInstructions(
         rooms=["kitchen", "living room"], surfaces=["counter", "sofa"]
-    ).make_guided_grammar()
+    ).make_guided_grammar(prefilled_think=prefilled_think)
 
 
 def test_cancel_is_advertised():
@@ -121,7 +121,23 @@ def test_prompt_is_byte_identical_to_the_dataset():
     assert not diff, "\n".join(diff)
 
 
-def test_grammar_is_structurally_valid():
+def test_prefilled_think_grammar_starts_inside_think_block():
+    grammar = _grammar(prefilled_think=True)
+    root = next(line for line in grammar.splitlines() if line.startswith("root ::="))
+    assert root.count('thought-body "</think>" ws') == 4
+    assert "thought-body ::= [^<]+" in grammar
+    assert 'think ::= "<think>" inner-text "</think>"' not in grammar
+
+
+def test_regular_grammar_still_emits_the_complete_think_tag():
+    grammar = _grammar()
+    root = next(line for line in grammar.splitlines() if line.startswith("root ::="))
+    assert "think ws plan ws speech ws exec" in root
+    assert 'think ::= "<think>" inner-text "</think>"' in grammar
+
+
+@pytest.mark.parametrize("prefilled_think", [False, True])
+def test_grammar_is_structurally_valid(prefilled_think):
     """Every rule referenced by another must be defined, and none may be empty.
 
     A malformed grammar is rejected by vLLM's structured-output backend at
@@ -129,7 +145,7 @@ def test_grammar_is_structurally_valid():
     """
     import re
 
-    grammar = _grammar()
+    grammar = _grammar(prefilled_think=prefilled_think)
     rules: dict[str, str] = {}
     for line in grammar.splitlines():
         if " ::= " not in line:

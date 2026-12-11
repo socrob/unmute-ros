@@ -132,8 +132,9 @@ class LLMTagPrinter:
             matched = next((c for c in candidates if chunk.startswith(c)), None)
             if matched is not None:
                 if self._current_tag is None:
-                    self._current_tag = matched[1:-1]
-                    self._content_buf = ""
+                    if matched in _OPEN_TAGS:
+                        self._current_tag = matched[1:-1]
+                        self._content_buf = ""
                 else:
                     if self._content_buf:
                         out.append((self._current_tag, self._content_buf))
