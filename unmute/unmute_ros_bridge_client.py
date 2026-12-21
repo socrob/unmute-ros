@@ -661,6 +661,10 @@ async def run_bridge() -> None:
                             turn_open = False
                             first_audio_seen = False
                             first_raw_token_seen = False
+                            # True when the response's text finished before any
+                            # audio arrived. The audio that follows belongs to
+                            # this turn, so it must not open a new one.
+                            awaiting_audio = False
                             # What the STT made of the user's speech, rebuilt
                             # from its deltas. This backend never sends
                             # transcription.completed, so the only record of
@@ -733,6 +737,7 @@ async def run_bridge() -> None:
                                             last_char_by_speaker["unmute"] = None
                                             text_deltas.clear()
                                             pending_tag_blocks.clear()
+                                            awaiting_audio = False
                                             if tag_printer is not None:
                                                 tag_printer.flush()
                                         elif (
@@ -751,12 +756,25 @@ async def run_bridge() -> None:
                                         continue
 
                                     if msg_type == "response.audio.delta":
-                                        if not turn_open:
+                                        if awaiting_audio:
+                                            # The audio for a response whose text
+                                            # already finished. It belongs to
+                                            # that turn, so do not open a new
+                                            # one -- otherwise the log reads as
+                                            # a turn that spoke before it
+                                            # generated.
+                                            awaiting_audio = False
+                                        elif not turn_open:
                                             turn_open = True
                                             EVENTS.next_turn()
                                         if not first_audio_seen:
                                             first_audio_seen = True
                                             EVENTS.emit("assistant.audio_first")
+                                            await laptop_ws.send(
+                                                json.dumps(
+                                                    {"type": "robot.audio_started"}
+                                                )
+                                            )
                                         assistant_speaking = True
                                         assistant_audio_seen = True
                                         payload = {
@@ -838,6 +856,7 @@ async def run_bridge() -> None:
                                         # the model never learns its action finished.
                                         assistant_speaking = False
                                         assistant_audio_seen = False
+                                        awaiting_audio = False
                                         _reset_tag_state("interrupted_by_vad")
                                         await _flush_action_results()
                                     elif msg_type == "response.text.delta":
@@ -864,6 +883,10 @@ async def run_bridge() -> None:
                                         EVENTS.emit("assistant.audio_done")
                                         assistant_speaking = False
                                         assistant_audio_seen = False
+                                        awaiting_audio = False
+                                        await laptop_ws.send(
+                                            json.dumps({"type": "robot.audio_done"})
+                                        )
                                         await _flush_action_results()
                                     elif msg_type == "unmute.response.text.delta.ready":
                                         raw_delta = data.get("delta", "")
@@ -910,6 +933,10 @@ async def run_bridge() -> None:
                                                     tag_printer.feed(raw_delta)
                                                 )
                                     elif msg_type == "response.text.done":
+                                        # Whether audio arrived for THIS
+                                        # response, captured before the flag is
+                                        # cleared below.
+                                        audio_seen_this_response = assistant_audio_seen
                                         if not assistant_audio_seen:
                                             assistant_speaking = False
                                         assistant_audio_seen = False
@@ -977,6 +1004,19 @@ async def run_bridge() -> None:
                                         )
                                         await _flush_action_results()
                                         EVENTS.emit("assistant.text_done")
+                                        if not audio_seen_this_response:
+                                            # The text is done but no audio has
+                                            # arrived. From the bus this is
+                                            # indistinguishable from a finished
+                                            # turn, so tell the harness: it must
+                                            # not start the next utterance while
+                                            # this audio is still queued.
+                                            awaiting_audio = True
+                                            await laptop_ws.send(
+                                                json.dumps(
+                                                    {"type": "robot.audio_pending"}
+                                                )
+                                            )
                                         turn_open = False
                                         first_audio_seen = False
                                         first_raw_token_seen = False
