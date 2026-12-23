@@ -503,7 +503,9 @@ def _render_domestic_robot_grammar(
 
     lines.append("")
     lines.append("inner-text ::= [^<]+")
-    lines.append('string     ::= "\\"" ([^"\\\\] | "\\\\" .)* "\\""')
+    # xgrammar rejects a bare `.` ("Rule '.' is not defined"); spell the
+    # escaped-character alternative out as a character class instead.
+    lines.append('string     ::= "\\"" ([^"\\\\] | "\\\\" [^\\n])* "\\""')
     lines.append('boolean    ::= "true" | "false"')
     lines.append("ws         ::= [ \\t\\n]*")
     return "\n".join(lines) + "\n"
