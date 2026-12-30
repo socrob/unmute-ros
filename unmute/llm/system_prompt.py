@@ -390,6 +390,42 @@ def _render_action_signatures(actions: tuple[ActionDef, ...]) -> str:
     return "\n".join(lines)
 
 
+def _render_action_rule(
+    a: ActionDef,
+    rule_name: str,
+    *,
+    pin: dict[str, str] | None = None,
+) -> str:
+    """Render one action's JSON rule, optionally pinning an arg to a literal."""
+    pin = pin or {}
+    parts: list[str] = []
+    parts.append('"{" ws')
+    parts.append('"\\"name\\"" ws ":" ws ' + f'"\\"{a.name}\\""')
+    parts.append('"," ws "\\"parameters\\"" ws ":" ws "{" ws')
+    for i, arg in enumerate(a.args):
+        if i > 0:
+            parts.append('"," ws')
+        if arg.name in pin:
+            value_rule = f'"\\"{pin[arg.name]}\\""'
+        elif arg.fixed_value is not None:
+            value_rule = f'"\\"{arg.fixed_value}\\""'
+        elif arg.choices is not None:
+            value_rule = arg.choices
+        elif arg.py_type == "bool":
+            value_rule = "boolean"
+        else:
+            value_rule = "string"
+        parts.append(f'"\\"{arg.name}\\"" ws ":" ws {value_rule}')
+    parts.append('ws "}"')
+    if _returns_value(a):
+        output_literal = f'"\\"{a.output}\\""'
+    else:
+        output_literal = '"null"'
+    parts.append('"," ws "\\"output\\"" ws ":" ws ' + output_literal)
+    parts.append('ws "}"')
+    return f"{rule_name} ::= " + " ".join(parts)
+
+
 def _render_domestic_robot_grammar(
     actions: tuple[ActionDef, ...],
     objects: tuple[str, ...] | None = None,
@@ -397,6 +433,7 @@ def _render_domestic_robot_grammar(
     surfaces: tuple[str, ...] | None = None,
     *,
     prefilled_think: bool = False,
+    in_flight_action: str | None = None,
 ) -> str:
     """Generate a GBNF grammar enforcing the domestic robot output format.
 
@@ -407,6 +444,11 @@ def _render_domestic_robot_grammar(
     ACTIONS, emitting ``{"name": ..., "parameters": {...}, "output": ...}``.
     The ``output`` value is a fixed literal per action: the bound variable name,
     or JSON ``null``.
+
+    With ``in_flight_action`` set, an action is running: the only legal <exec>
+    is ``cancel`` naming it, and no <plan> is admitted (a plan is intent, not a
+    command stream, and never preempts a running action). The model must emit
+    ``cancel`` and wait for its result before it plans or acts again.
     """
     action_rule_names = [a.name for a in actions]
     action_alt = " | ".join(action_rule_names)
@@ -418,7 +460,27 @@ def _render_domestic_robot_grammar(
     # planning turn acts), and <speech> NEVER precedes <plan> -- the canonical
     # order is think->plan->speech->exec. Blocks may be separated by
     # whitespace/newlines (`ws`).
-    if prefilled_think:
+    if in_flight_action is not None:
+        # An action is in flight: the only legal <exec> is `cancel` naming it.
+        # No <plan> -- a plan is intent, not a command stream, and never
+        # preempts a running action.
+        if prefilled_think:
+            thought_prefix = 'thought-body "</think>" ws '
+            root_alternatives = [
+                thought_prefix + "speech ws exec",
+                thought_prefix + "speech",
+                thought_prefix + "exec",
+            ]
+        else:
+            root_alternatives = [
+                "think ws speech ws exec",
+                "speech ws exec",
+                "think ws speech",
+                "speech",
+                "think ws exec",
+                "exec",
+            ]
+    elif prefilled_think:
         # Qwen chat templates put the opening <think> in the prompt. The grammar
         # therefore starts at the generated thought body and requires its closer.
         thought_prefix = 'thought-body "</think>" ws '
@@ -449,36 +511,21 @@ def _render_domestic_robot_grammar(
     lines.append(
         'plan      ::= "<plan>" ws "[" ws action ("," ws action)* ws "]" ws "</plan>"'
     )
-    lines.append('exec      ::= "<exec>" ws action ws "</exec>"')
+    if in_flight_action is not None:
+        lines.append('exec      ::= "<exec>" ws cancel_in_flight ws "</exec>"')
+    else:
+        lines.append('exec      ::= "<exec>" ws action ws "</exec>"')
     lines.append("")
     lines.append(f"action ::= {action_alt}")
     lines.append("")
 
     for a, rule_name in zip(actions, action_rule_names, strict=True):
-        parts: list[str] = []
-        parts.append('"{" ws')
-        parts.append('"\\"name\\"" ws ":" ws ' + f'"\\"{a.name}\\""')
-        parts.append('"," ws "\\"parameters\\"" ws ":" ws "{" ws')
-        for i, arg in enumerate(a.args):
-            if i > 0:
-                parts.append('"," ws')
-            if arg.fixed_value is not None:
-                value_rule = f'"\\"{arg.fixed_value}\\""'
-            elif arg.choices is not None:
-                value_rule = arg.choices
-            elif arg.py_type == "bool":
-                value_rule = "boolean"
-            else:
-                value_rule = "string"
-            parts.append(f'"\\"{arg.name}\\"" ws ":" ws {value_rule}')
-        parts.append('ws "}"')
-        if _returns_value(a):
-            output_literal = f'"\\"{a.output}\\""'
-        else:
-            output_literal = '"null"'
-        parts.append('"," ws "\\"output\\"" ws ":" ws ' + output_literal)
-        parts.append('ws "}"')
-        lines.append(f"{rule_name} ::= " + " ".join(parts))
+        lines.append(_render_action_rule(a, rule_name))
+
+    if in_flight_action is not None:
+        cancel_def = next(a for a in actions if a.name == "cancel")
+        lines.append(_render_action_rule(
+            cancel_def, "cancel_in_flight", pin={"action": in_flight_action}))
 
     # Emit a named rule for each choice set referenced by an arg, in first-use order.
     # `cancel.action` is pinned to the cancellable actions, derived from the same
@@ -1058,6 +1105,11 @@ class DomesticRobotInstructions(BaseModel):
     # until the robot API forwards its map). The flat rooms/surfaces above still
     # scope the grammar; this only drives the prompt text.
     semantic_map: dict | None = None
+    # The action currently in flight, forwarded by the bridge via session.update.
+    # When set, the grammar admits only `cancel` naming it as the next <exec>
+    # and no <plan>: a plan is intent, not a command stream, and never preempts
+    # a running action. None -> idle, the full grammar.
+    in_flight_action: str | None = None
 
     def _places(self) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None]:
         rooms = tuple(self.rooms) if self.rooms else None
@@ -1087,6 +1139,7 @@ class DomesticRobotInstructions(BaseModel):
             rooms,
             surfaces,
             prefilled_think=prefilled_think,
+            in_flight_action=self.in_flight_action,
         )
 
 

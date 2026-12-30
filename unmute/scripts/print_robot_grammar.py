@@ -53,6 +53,11 @@ def main() -> None:
         help="render the continuation grammar for templates that prefill <think>",
     )
     parser.add_argument(
+        "--in-flight",
+        default=None,
+        help="render the in-flight grammar for this running action (cancel-only)",
+    )
+    parser.add_argument(
         "--sha256",
         action="store_true",
         help="print only the grammar fingerprint (matches the backend log line)",
@@ -65,6 +70,7 @@ def main() -> None:
         _split(args.rooms),
         _split(args.surfaces),
         prefilled_think=args.prefilled_think,
+        in_flight_action=args.in_flight,
     )
 
     if args.sha256:

@@ -39,6 +39,10 @@ ACTION_SIMULATOR = os.environ.get("ACTION_SIMULATOR", "false").lower() == "true"
 # really exist. None until the backend reports it (it loads after we connect),
 # so we re-send session.update once it arrives.
 _latest_world_vocab: dict | None = None
+# The action currently in flight, forwarded to the backend via session.update so
+# the grammar can admit only `cancel` naming it as the next <exec>. Set when an
+# exec is dispatched to the bus and cleared when its action_result arrives.
+_in_flight_action: str | None = None
 RECONNECT_DELAY_SEC = float(os.environ.get("RECONNECT_DELAY_SEC", "3.0"))
 PRINT_TEXT_DELTAS = os.environ.get("PRINT_TEXT_DELTAS", "false").lower() == "true"
 DEBUG_MIC_INPUT = os.environ.get("DEBUG_MIC_INPUT", "false").lower() == "true"
@@ -258,6 +262,10 @@ async def _send_initial_session_update(unmute_ws: websockets.ClientConnection) -
                 semantic_map = _latest_world_vocab.get("semantic_map")
                 if semantic_map is not None:
                     resolved_instructions["semantic_map"] = semantic_map
+            # While an action is in flight the grammar admits only `cancel`
+            # naming it as the next <exec> and no <plan>.
+            if _in_flight_action is not None:
+                resolved_instructions["in_flight_action"] = _in_flight_action
         session["instructions"] = resolved_instructions
 
     payload = {
@@ -373,6 +381,11 @@ async def run_bridge() -> None:
                                 content = action_result_queue.get_nowait()
                             except asyncio.QueueEmpty:
                                 return
+                            # A deferred session.update (world vocab or in-flight
+                            # state) must be applied before the result triggers
+                            # the next generation, or the model generates with
+                            # the stale grammar.
+                            await _flush_deferred_vocab_refresh()
                             await _send_action_result(content)
 
                         def _queue_action_result(content: str) -> None:
@@ -474,6 +487,28 @@ async def run_bridge() -> None:
                                                 new_vocab["rooms"],
                                                 new_vocab["surfaces"],
                                             )
+                                            await _send_initial_session_update(
+                                                unmute_ws
+                                            )
+                                    continue
+
+                                if msg_type == "robot.in_flight":
+                                    # The executor is the source of truth for
+                                    # which action is running. Forward it to the
+                                    # LLM service so the grammar admits only
+                                    # `cancel` naming it as the next <exec> and
+                                    # no <plan>.
+                                    global _in_flight_action
+                                    new_in_flight = data.get("action")
+                                    if new_in_flight != _in_flight_action:
+                                        _in_flight_action = new_in_flight
+                                        EVENTS.emit(
+                                            "in_flight.updated",
+                                            action=new_in_flight,
+                                        )
+                                        if assistant_speaking:
+                                            pending_vocab_refresh = True
+                                        else:
                                             await _send_initial_session_update(
                                                 unmute_ws
                                             )

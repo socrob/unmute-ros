@@ -31,9 +31,13 @@ DATASET_PROMPT = Path(
 )
 
 
-def _grammar(*, prefilled_think: bool = False) -> str:
+def _grammar(
+    *, prefilled_think: bool = False, in_flight_action: str | None = None
+) -> str:
     return DomesticRobotInstructions(
-        rooms=["kitchen", "living room"], surfaces=["counter", "sofa"]
+        rooms=["kitchen", "living room"],
+        surfaces=["counter", "sofa"],
+        in_flight_action=in_flight_action,
     ).make_guided_grammar(prefilled_think=prefilled_think)
 
 
@@ -159,6 +163,50 @@ def test_grammar_is_structurally_valid(prefilled_think):
     for name, body in rules.items():
         stripped = re.sub(r'"(?:[^"\\]|\\.)*"', "", body)  # string literals
         stripped = re.sub(r"\[(?:\\.|[^\]])*\]", "", stripped)  # char classes
+        for token in re.findall(r"[A-Za-z_][A-Za-z0-9_-]*", stripped):
+            if token == "ws":
+                continue
+            assert token in rules, f"rule {name!r} references undefined {token!r}"
+
+
+def test_in_flight_grammar_admits_only_cancel_naming_the_running_action():
+    grammar = _grammar(in_flight_action="place")
+    rules = {
+        line.split(" ::= ", 1)[0].strip(): line.split(" ::= ", 1)[1]
+        for line in grammar.splitlines()
+        if " ::= " in line
+    }
+    exec_rule = rules["exec"]
+    assert "cancel_in_flight" in exec_rule
+    assert "action" not in exec_rule.replace("cancel_in_flight", "")
+    cancel_rule = rules["cancel_in_flight"]
+    assert '"\\"action\\"" ws ":" ws "\\"place\\""' in cancel_rule
+
+
+def test_in_flight_grammar_has_no_plan_alternative():
+    grammar = _grammar(in_flight_action="place")
+    root = next(line for line in grammar.splitlines() if line.startswith("root ::="))
+    assert "plan" not in root
+
+
+@pytest.mark.parametrize("prefilled_think", [False, True])
+def test_in_flight_grammar_is_structurally_valid(prefilled_think):
+    import re
+
+    grammar = _grammar(prefilled_think=prefilled_think, in_flight_action="place")
+    rules: dict[str, str] = {}
+    for line in grammar.splitlines():
+        if " ::= " not in line:
+            continue
+        name, body = line.split(" ::= ", 1)
+        name = name.strip()
+        assert name not in rules, f"duplicate rule {name!r}"
+        assert body.strip(), f"empty rule {name!r}"
+        rules[name] = body
+
+    for name, body in rules.items():
+        stripped = re.sub(r'"(?:[^"\\]|\\.)*"', "", body)
+        stripped = re.sub(r"\[(?:\\.|[^\]])*\]", "", stripped)
         for token in re.findall(r"[A-Za-z_][A-Za-z0-9_-]*", stripped):
             if token == "ws":
                 continue
