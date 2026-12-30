@@ -681,14 +681,14 @@ async def run_bridge() -> None:
                                     )
 
                         async def _flush_deferred_vocab_refresh() -> None:
-                            """Send a world-vocab session.update that was held back
-                            because the assistant was mid-response, now that the turn
-                            has finished."""
+                            """Send a session.update (world vocab or in-flight
+                            state) that was held back because the assistant was
+                            mid-response, now that the turn has finished."""
                             nonlocal pending_vocab_refresh
                             if pending_vocab_refresh:
                                 pending_vocab_refresh = False
                                 logger.info(
-                                    "Response finished; sending the deferred world-vocab "
+                                    "Response finished; sending the deferred "
                                     "session.update."
                                 )
                                 await _send_initial_session_update(unmute_ws)
@@ -901,6 +901,7 @@ async def run_bridge() -> None:
                                         assistant_audio_seen = False
                                         awaiting_audio = False
                                         _reset_tag_state("interrupted_by_vad")
+                                        await _flush_deferred_vocab_refresh()
                                         await _flush_action_results()
                                     elif msg_type == "response.text.delta":
                                         if not turn_open:
@@ -930,6 +931,12 @@ async def run_bridge() -> None:
                                         await laptop_ws.send(
                                             json.dumps({"type": "robot.audio_done"})
                                         )
+                                        # The response is over. A session.update held
+                                        # back mid-response (world vocab or in-flight
+                                        # state) must go out now: text.done fires before
+                                        # the executor's robot.in_flight arrives, so
+                                        # its flush is too early for the next turn.
+                                        await _flush_deferred_vocab_refresh()
                                         await _flush_action_results()
                                     elif msg_type == "unmute.response.text.delta.ready":
                                         raw_delta = data.get("delta", "")
