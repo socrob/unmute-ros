@@ -519,10 +519,10 @@ async def run_bridge() -> None:
                                     # `status` says how it was reported to the
                                     # model: CANCELLED when the model's own
                                     # `cancel` settled it (no action_result for
-                                    # the action), FAILED when a re-plan
-                                    # preempted it and the action's own result
-                                    # follows. This event remains available to
-                                    # the eval harness.
+                                    # the action), FAILED when the abort came
+                                    # from a session reset and the action's own
+                                    # result follows. This event remains
+                                    # available to the eval harness.
                                     EVENTS.emit(
                                         "exec.cancelled",
                                         action=data.get("name"),
