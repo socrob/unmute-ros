@@ -502,6 +502,12 @@ async def run_bridge() -> None:
                                     new_in_flight = data.get("action")
                                     if new_in_flight != _in_flight_action:
                                         _in_flight_action = new_in_flight
+                                        logger.info(
+                                            "In-flight action updated: %s; %s session.update.",
+                                            new_in_flight,
+                                            "deferring" if assistant_speaking else
+                                            "re-sending",
+                                        )
                                         EVENTS.emit(
                                             "in_flight.updated",
                                             action=new_in_flight,
