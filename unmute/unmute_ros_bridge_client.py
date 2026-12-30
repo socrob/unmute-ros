@@ -502,10 +502,12 @@ async def run_bridge() -> None:
 
                                 if msg_type == "robot.exec_invalid":
                                     # An exec the executor could not dispatch
-                                    # (unparseable JSON, missing name). It is
-                                    # answered FAILED so the model can replan;
-                                    # recorded here so a run that trips this is
-                                    # distinguishable from one that stalled.
+                                    # (unparseable JSON, missing name, or a
+                                    # non-cancel exec while another action is
+                                    # in flight). It is answered FAILED/BLOCKED
+                                    # so the model can replan; recorded here so
+                                    # a run that trips this is distinguishable
+                                    # from one that stalled.
                                     EVENTS.emit(
                                         "exec.invalid",
                                         action=data.get("name"),
